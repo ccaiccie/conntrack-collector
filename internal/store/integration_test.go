@@ -451,3 +451,75 @@ func TestIntegrationInsertRejectionIsClassified(t *testing.T) {
 		t.Errorf("insert after a rejected batch failed: %v", err)
 	}
 }
+
+// flow_end has millisecond resolution, and a window must be honoured at that
+// resolution. Bounds cut to whole seconds would open the window up to a second
+// early and close it up to a second short.
+func TestIntegrationSubSecondWindow(t *testing.T) {
+	s, ctx := openTestStore(t)
+	sec := time.Now().UTC().Truncate(time.Minute).Add(-90 * time.Second)
+
+	flows := testFlows(sec)[:3]
+	for i, ms := range []int{200, 500, 800} {
+		flows[i].FlowEnd = sec.Add(time.Duration(ms) * time.Millisecond)
+		flows[i].FlowStart = flows[i].FlowEnd.Add(-time.Second)
+		flows[i].Host, flows[i].Packets, flows[i].Bytes = "router", 1, uint64(ms)
+	}
+	if err := s.InsertFlows(ctx, flows); err != nil {
+		t.Fatalf("InsertFlows: %v", err)
+	}
+
+	at := func(ms int) time.Time { return sec.Add(time.Duration(ms) * time.Millisecond) }
+	for _, tc := range []struct {
+		name      string
+		from, to  time.Time
+		wantFlows int
+		wantBytes uint64
+	}{
+		{"whole second", at(0), at(999), 3, 1500},
+		{"opens after the first flow", at(300), at(999), 2, 1300},
+		{"closes before the last flow", at(0), at(700), 2, 700},
+		{"both bounds inclusive to the millisecond", at(500), at(500), 1, 500},
+		{"between flows", at(501), at(799), 0, 0},
+		// A bound finer than the column must not pull in a neighbouring flow.
+		{"sub-millisecond lower bound", at(500).Add(time.Microsecond), at(999), 1, 800},
+		{"sub-millisecond upper bound", at(0), at(500).Add(-time.Microsecond), 1, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.QueryFlows(ctx, QueryFilter{From: tc.from, To: tc.to})
+			if err != nil {
+				t.Fatalf("QueryFlows: %v", err)
+			}
+			if len(got) != tc.wantFlows {
+				t.Errorf("QueryFlows returned %d flows, want %d", len(got), tc.wantFlows)
+			}
+
+			// Unfiltered statistics take the rollup path, an IP filter the
+			// raw path; both must agree with the raw rows.
+			for name, f := range map[string]QueryFilter{
+				"rollup": {From: tc.from, To: tc.to},
+				"raw":    {From: tc.from, To: tc.to, IP: "0.0.0.0/0"},
+			} {
+				st, err := s.GetStats(ctx, f)
+				if err != nil {
+					t.Fatalf("GetStats (%s): %v", name, err)
+				}
+				if st.TotalFlows != uint64(tc.wantFlows) || st.TotalBytes != tc.wantBytes {
+					t.Errorf("GetStats (%s): flows=%d bytes=%d, want %d %d", name, st.TotalFlows, st.TotalBytes, tc.wantFlows, tc.wantBytes)
+				}
+			}
+
+			hosts, err := s.ListHosts(ctx, tc.from, tc.to)
+			if err != nil {
+				t.Fatalf("ListHosts: %v", err)
+			}
+			var hostFlows uint64
+			for _, h := range hosts {
+				hostFlows += h.FlowCount
+			}
+			if hostFlows != uint64(tc.wantFlows) {
+				t.Errorf("ListHosts counted %d flows, want %d", hostFlows, tc.wantFlows)
+			}
+		})
+	}
+}

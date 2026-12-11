@@ -365,10 +365,10 @@ func (s *Store) ListHosts(ctx context.Context, from, to time.Time) ([]HostSummar
 			max(flow_end) AS last_seen,
 			groupUniqArray(protocol_version) AS protos
 		FROM flows
-		WHERE flow_end >= ? AND flow_end <= ?
+		WHERE flow_end >= `+tsBound+` AND flow_end <= `+tsBound+`
 		GROUP BY host
 		ORDER BY total_bytes DESC
-	`, []any{from, to}, func(rows driver.Rows) error {
+	`, []any{lowerBound(from), upperBound(to)}, func(rows driver.Rows) error {
 		var h HostSummary
 		var expIP net.IP
 		if err := rows.Scan(&h.Host, &expIP, &h.FlowCount, &h.TotalPackets, &h.TotalBytes, &h.LastSeen, &h.ProtocolVersions); err != nil {
@@ -735,6 +735,35 @@ func normalizeWindow(from, to time.Time) (time.Time, time.Time) {
 	return from.UTC(), to.UTC()
 }
 
+// tsBound is the placeholder for a bound compared against flow_end.
+//
+// The driver renders a time.Time bound to a plain "?" as toDateTime('...'),
+// which has whole-second precision, while flow_end is a DateTime64(3). Bound
+// that way, a window would start up to a second early and stop up to a second
+// short. The bounds are therefore passed as millisecond strings (see
+// lowerBound and upperBound) and parsed by the server.
+const tsBound = "toDateTime64(?, 3, 'UTC')"
+
+const tsBoundLayout = "2006-01-02 15:04:05.000"
+
+// lowerBound renders t for "flow_end >= tsBound". flow_end has millisecond
+// resolution, so a bound with a finer fraction is rounded up: no stored value
+// lies between it and the next whole millisecond.
+func lowerBound(t time.Time) string {
+	ms := t.Truncate(time.Millisecond)
+	if ms.Before(t) {
+		ms = ms.Add(time.Millisecond)
+	}
+	return ms.UTC().Format(tsBoundLayout)
+}
+
+// upperBound renders t for "flow_end <= tsBound" or "flow_end < tsBound".
+// Rounding down to the millisecond loses nothing for "<=". The "<" bounds are
+// whole minutes, which need no rounding.
+func upperBound(t time.Time) string {
+	return t.Truncate(time.Millisecond).UTC().Format(tsBoundLayout)
+}
+
 func chooseBucketSeconds(from, to time.Time) int {
 	d := to.Sub(from)
 	switch {
@@ -763,8 +792,8 @@ func buildFlowWhere(f QueryFilter, src statsSource) (string, []any, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	clauses := append([]string{src.timeCol + " >= ?", src.timeCol + " <= ?"}, filters...)
-	args := append([]any{from, to}, fargs...)
+	clauses := append([]string{src.timeCol + " >= " + tsBound, src.timeCol + " <= " + tsBound}, filters...)
+	args := append([]any{lowerBound(from), upperBound(to)}, fargs...)
 	return strings.Join(clauses, " AND "), args, nil
 }
 
@@ -843,6 +872,9 @@ func ceilMinute(t time.Time) time.Time {
 // minute up to and including to are read from the raw flows table. Without this, the rollup could include flows up to a minute outside
 // [from, to] and disagree with the raw table over the same window.
 //
+// The rollup bounds are whole minutes and are bound as plain times. The raw
+// table's bounds use tsBound, so the sub-second part of from and to is kept.
+//
 // The returned args are positional and must be passed in the order the
 // placeholders appear in the expression (the branches are joined in order).
 func buildRollupUnion(f QueryFilter, from, to time.Time) (string, []any, error) {
@@ -865,20 +897,20 @@ func buildRollupUnion(f QueryFilter, from, to time.Time) (string, []any, error) 
 		args = append(args, fromS, toS)
 		args = append(args, fargs...)
 		if from.Before(fromS) {
-			branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= ? AND flow_end < ?"+filterSQL)
-			args = append(args, from, fromS)
+			branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= "+tsBound+" AND flow_end < "+tsBound+filterSQL)
+			args = append(args, lowerBound(from), upperBound(fromS))
 			args = append(args, fargs...)
 		}
 		// Always present, even when to is minute-aligned: the window is
 		// closed at to, so flows ending exactly then still belong to it.
-		branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= ? AND flow_end <= ?"+filterSQL)
-		args = append(args, toS, to)
+		branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= "+tsBound+" AND flow_end <= "+tsBound+filterSQL)
+		args = append(args, lowerBound(toS), upperBound(to))
 		args = append(args, fargs...)
 	} else {
 		// The window contains no whole minute (it spans at most one), so the
 		// raw table answers all of it.
-		branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= ? AND flow_end <= ?"+filterSQL)
-		args = append(args, from, to)
+		branches = append(branches, "SELECT "+rawBranchCols+" FROM flows WHERE flow_end >= "+tsBound+" AND flow_end <= "+tsBound+filterSQL)
+		args = append(args, lowerBound(from), upperBound(to))
 		args = append(args, fargs...)
 	}
 	return "(" + strings.Join(branches, " UNION ALL ") + ") AS src", args, nil

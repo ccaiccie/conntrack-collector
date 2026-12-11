@@ -323,7 +323,9 @@ func (o *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if providerErr := r.URL.Query().Get("error"); providerErr != "" {
-		log.Printf("[WARN] OIDC provider returned error: %s (%s)", providerErr, r.URL.Query().Get("error_description"))
+		// Both values come from the request URL, which anyone can craft, so
+		// they are quoted to keep line breaks out of the log.
+		log.Printf("[WARN] OIDC provider returned error: %q (%q)", providerErr, r.URL.Query().Get("error_description"))
 		redirectLoginError(w, r, "sso_denied")
 		return
 	}

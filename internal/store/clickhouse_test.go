@@ -43,7 +43,7 @@ func TestBuildFlowWhere(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"flow_end >= ?", "flow_end <= ?", "host = ?", "protocol_version = ?", "has_nat = 1", "src_port = ?", "proto = ?", "post_nat_dst_ip <= ?"} {
+	for _, want := range []string{"flow_end >= " + tsBound, "flow_end <= " + tsBound, "host = ?", "protocol_version = ?", "has_nat = 1", "src_port = ?", "proto = ?", "post_nat_dst_ip <= ?"} {
 		if !strings.Contains(where, want) {
 			t.Errorf("WHERE is missing %q: %s", want, where)
 		}
@@ -51,21 +51,49 @@ func TestBuildFlowWhere(t *testing.T) {
 	if got := strings.Count(where, "?"); got != len(args) {
 		t.Errorf("%d placeholders but %d args", got, len(args))
 	}
-	if args[0] != from || args[2] != "router" || args[3] != "ipfix" {
+	if args[0] != "2026-01-02 03:04:45.000" || args[1] != "2026-01-02 04:04:45.000" || args[2] != "router" || args[3] != "ipfix" {
 		t.Errorf("unexpected args: %v", args[:4])
 	}
 
-	// buildFlowWhere is time-exact for any source; rollup-backed windows are
-	// built separately by buildRollupUnion.
-	where, args, err = buildFlowWhere(QueryFilter{From: from, To: to, Host: "router"}, rollupSource)
+	// The sub-second part of the window reaches the query: flow_end has
+	// millisecond resolution, and a bound cut to whole seconds would start
+	// the window early and end it short.
+	_, args, err = buildFlowWhere(QueryFilter{From: from.Add(250 * time.Millisecond), To: to.Add(750 * time.Millisecond)}, rawSource)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(where, "minute >= ? AND minute <= ?") {
-		t.Errorf("rollup WHERE = %s", where)
+	if args[0] != "2026-01-02 03:04:45.250" || args[1] != "2026-01-02 04:04:45.750" {
+		t.Errorf("sub-second window was altered: %v", args[:2])
 	}
-	if got := args[0].(time.Time); !got.Equal(from) {
-		t.Errorf("time window was altered: %s", got)
+}
+
+func TestTimeBounds(t *testing.T) {
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	cases := []struct {
+		offset       time.Duration
+		lower, upper string
+	}{
+		{0, "2026-01-02 03:04:05.000", "2026-01-02 03:04:05.000"},
+		{123 * time.Millisecond, "2026-01-02 03:04:05.123", "2026-01-02 03:04:05.123"},
+		// Finer than the column: no stored value lies inside the millisecond,
+		// so the lower bound moves up and the upper bound down.
+		{123*time.Millisecond + 400*time.Microsecond, "2026-01-02 03:04:05.124", "2026-01-02 03:04:05.123"},
+		{999*time.Millisecond + 1, "2026-01-02 03:04:06.000", "2026-01-02 03:04:05.999"},
+	}
+	for _, tc := range cases {
+		ts := base.Add(tc.offset)
+		if got := lowerBound(ts); got != tc.lower {
+			t.Errorf("lowerBound(+%s) = %s, want %s", tc.offset, got, tc.lower)
+		}
+		if got := upperBound(ts); got != tc.upper {
+			t.Errorf("upperBound(+%s) = %s, want %s", tc.offset, got, tc.upper)
+		}
+	}
+
+	// Bounds are rendered in UTC whatever zone the time carries.
+	est := time.FixedZone("EST", -5*3600)
+	if got := lowerBound(base.In(est)); got != "2026-01-02 03:04:05.000" {
+		t.Errorf("lowerBound in another zone = %s", got)
 	}
 }
 
@@ -117,6 +145,31 @@ func TestBuildRollupUnion(t *testing.T) {
 	}
 	if got := strings.Count(expr, "?"); got != len(args) {
 		t.Errorf("%d placeholders but %d args: %s", got, len(args), expr)
+	}
+
+	// Raw branches keep the sub-second part of the window; the rollup branch
+	// is bounded by whole minutes.
+	subFrom := mid.Add(300 * time.Millisecond)
+	subTo := aligned.Add(time.Hour + 30*time.Second + 700*time.Millisecond)
+	expr, args, err = buildRollupUnion(QueryFilter{}, subFrom, subTo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantArgs := []any{
+		aligned.Add(time.Minute), aligned.Add(time.Hour), // rollup: whole minutes
+		"2026-01-02 03:00:45.300", "2026-01-02 03:01:00.000", // raw head
+		"2026-01-02 04:00:00.000", "2026-01-02 04:00:30.700", // raw tail
+	}
+	if len(args) != len(wantArgs) {
+		t.Fatalf("args = %v, want %v", args, wantArgs)
+	}
+	for i := range wantArgs {
+		if args[i] != wantArgs[i] {
+			t.Errorf("arg %d = %v, want %v (%s)", i, args[i], wantArgs[i], expr)
+		}
+	}
+	if got := strings.Count(expr, "flow_end >= "+tsBound); got != 2 {
+		t.Errorf("raw branches with a millisecond lower bound = %d, want 2: %s", got, expr)
 	}
 
 	// The rollup path must reject filters only the raw table can answer.
@@ -224,16 +277,33 @@ func TestRunLimited(t *testing.T) {
 		t.Errorf("done=%d peak=%d", done.Load(), peak.Load())
 	}
 
-	// The first failure is returned and cancels tasks still waiting or running.
+	// The first failure is returned and cancels a task that is still running.
+	// Every task here has a slot of its own. A task that blocks until it is
+	// cancelled must never be able to keep the failing task from running:
+	// that is a deadlock in the test, not something runLimited can resolve.
 	boom := errors.New("boom")
 	var cancelled atomic.Int32
+	started := make(chan struct{})
 	err := runLimited(context.Background(), 2,
-		func(ctx context.Context) error { return boom },
-		func(ctx context.Context) error { <-ctx.Done(); cancelled.Add(1); return ctx.Err() },
-		func(ctx context.Context) error { <-ctx.Done(); cancelled.Add(1); return ctx.Err() },
+		func(ctx context.Context) error { close(started); <-ctx.Done(); cancelled.Add(1); return ctx.Err() },
+		func(ctx context.Context) error { <-started; return boom },
 	)
 	if !errors.Is(err, boom) {
 		t.Errorf("err = %v, want boom", err)
+	}
+	if cancelled.Load() != 1 {
+		t.Errorf("running task saw %d cancellations, want 1", cancelled.Load())
+	}
+
+	// With tasks queued behind a single slot, the first failure is still the
+	// one reported: tasks cancelled while waiting do not replace it.
+	err = runLimited(context.Background(), 1,
+		func(ctx context.Context) error { return boom },
+		func(ctx context.Context) error { return boom },
+		func(ctx context.Context) error { return boom },
+	)
+	if !errors.Is(err, boom) {
+		t.Errorf("queued tasks: err = %v, want boom", err)
 	}
 }
 

@@ -2,13 +2,19 @@
 Description=Conntrack Collector (NetFlow v5/v9/IPFIX -> ClickHouse)
 After=network-online.target
 Wants=network-online.target
+# Both files must exist before the first start (see the comments below).
+# Without them the start fails once with a clear "assertion failed" message
+# instead of restarting every few seconds.
+AssertPathExists=/etc/conntrack-collector/clickhouse.env
+AssertPathExists=/etc/conntrack-collector/hosts.conf
 
 [Service]
 Type=simple
 # Both files are read by systemd as root before privileges are dropped, so
 # /etc/conntrack-collector and its files can stay root-only (0700/0600).
-# Create /etc/conntrack-collector/hosts.conf (copy deploy/hosts.example.conf
-# or leave empty) before starting.
+# Create /etc/conntrack-collector/clickhouse.env (copy
+# deploy/clickhouse.env.example) and /etc/conntrack-collector/hosts.conf (copy
+# deploy/hosts.example.conf or leave empty) before starting.
 EnvironmentFile=/etc/conntrack-collector/clickhouse.env
 LoadCredential=hosts.conf:/etc/conntrack-collector/hosts.conf
 ExecStart=/usr/local/bin/conntrack-collector -listen :9995 -rcvbuf 8388608 -hosts-file %d/hosts.conf

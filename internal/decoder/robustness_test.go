@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"conntrack-collector/internal/model"
 )
 
 var testNow = time.Unix(1700000000, 0).UTC()
@@ -604,5 +606,149 @@ func TestIdleTemplateExpiresOnDataAlone(t *testing.T) {
 	}
 	if got := dec.Stats().Templates; got != 1 {
 		t.Errorf("Templates = %d after the idle one's TTL, want 1", got)
+	}
+}
+
+// A template may carry both address families, with the unused one zero-filled.
+// The real addresses and their family must survive whichever comes first.
+func TestDualStackTemplateKeepsRealAddresses(t *testing.T) {
+	v4src, v4dst := []byte{192, 168, 1, 1}, []byte{10, 0, 0, 9}
+	v6src := []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	v6dst := []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}
+	zero4, zero16 := make([]byte, 4), make([]byte, 16)
+
+	v4First := tmpl(256, [2]uint16{8, 4}, [2]uint16{12, 4}, [2]uint16{27, 16}, [2]uint16{28, 16})
+	v6First := tmpl(256, [2]uint16{27, 16}, [2]uint16{28, 16}, [2]uint16{8, 4}, [2]uint16{12, 4})
+
+	cases := []struct {
+		name     string
+		pkt      []byte
+		src, dst string
+		ver      uint8
+	}{
+		{"v4 flow, v4 fields first", ipfixMsg(1, set(2, v4First), set(256, v4src, v4dst, zero16, zero16)), "192.168.1.1", "10.0.0.9", 4},
+		{"v4 flow, v6 fields first", ipfixMsg(1, set(2, v6First), set(256, zero16, zero16, v4src, v4dst)), "192.168.1.1", "10.0.0.9", 4},
+		{"v6 flow, v4 fields first", ipfixMsg(1, set(2, v4First), set(256, zero4, zero4, v6src, v6dst)), "2001:db8::1", "2001:db8::2", 6},
+		{"v6 flow, v6 fields first", ipfixMsg(1, set(2, v6First), set(256, v6src, v6dst, zero4, zero4)), "2001:db8::1", "2001:db8::2", 6},
+		// Nothing real in either family: the version is not guessed.
+		{"all zero", ipfixMsg(1, set(2, v4First), set(256, zero4, zero4, zero16, zero16)), "", "", 0},
+	}
+	for _, tc := range cases {
+		flows, err := New(nil).DecodePacket(udp("10.0.0.1", 2055), tc.pkt, testNow)
+		if err != nil || len(flows) != 1 {
+			t.Fatalf("%s: flows=%d err=%v", tc.name, len(flows), err)
+		}
+		f := flows[0]
+		if got := model.DisplayIP(f.SrcIP); got != tc.src {
+			t.Errorf("%s: src=%q, want %q", tc.name, got, tc.src)
+		}
+		if got := model.DisplayIP(f.DstIP); got != tc.dst {
+			t.Errorf("%s: dst=%q, want %q", tc.name, got, tc.dst)
+		}
+		if f.IPVersion != tc.ver {
+			t.Errorf("%s: ip_version=%d, want %d", tc.name, f.IPVersion, tc.ver)
+		}
+	}
+
+	// The same holds for post-NAT addresses: a zero-filled IPv6 field after a
+	// real IPv4 translation must not erase it.
+	pkt := ipfixMsg(1,
+		set(2, tmpl(256, [2]uint16{8, 4}, [2]uint16{225, 4}, [2]uint16{281, 16})),
+		set(256, v4src, []byte{203, 0, 113, 7}, zero16))
+	flows, err := New(nil).DecodePacket(udp("10.0.0.1", 2055), pkt, testNow)
+	if err != nil || len(flows) != 1 {
+		t.Fatalf("post-NAT: flows=%d err=%v", len(flows), err)
+	}
+	if got := model.DisplayIP(flows[0].PostNATSrcIP); got != "203.0.113.7" || !flows[0].HasNAT {
+		t.Errorf("post-NAT src=%q has_nat=%v, want 203.0.113.7 true", got, flows[0].HasNAT)
+	}
+}
+
+// A delta counter that is present and zero means no traffic since the last
+// export; the running total must not be stored in its place.
+func TestZeroDeltaIsNotReplacedByRunningTotal(t *testing.T) {
+	for _, order := range [][4]uint16{{1, 85, 2, 86}, {85, 1, 86, 2}} {
+		vals := map[uint16]uint64{1: 0, 85: 1000000, 2: 0, 86: 900}
+		pkt := ipfixMsg(1,
+			set(2, tmpl(256, [2]uint16{order[0], 8}, [2]uint16{order[1], 8}, [2]uint16{order[2], 8}, [2]uint16{order[3], 8})),
+			set(256, vals[order[0]], vals[order[1]], vals[order[2]], vals[order[3]]))
+		flows, err := New(nil).DecodePacket(udp("10.0.0.1", 2055), pkt, testNow)
+		if err != nil || len(flows) != 1 {
+			t.Fatalf("order %v: flows=%d err=%v", order, len(flows), err)
+		}
+		if flows[0].Bytes != 0 || flows[0].Packets != 0 {
+			t.Errorf("order %v: bytes=%d packets=%d, want 0 0", order, flows[0].Bytes, flows[0].Packets)
+		}
+	}
+
+	// A zero ingress delta still gives way to a non-zero egress delta.
+	pkt := v9Msg(1,
+		set(0, tmpl(256, [2]uint16{1, 4}, [2]uint16{23, 4}, [2]uint16{85, 8})),
+		set(256, uint32(0), uint32(700), uint64(5000)))
+	flows, _ := New(nil).DecodePacket(udp("10.0.0.1", 2055), pkt, testNow)
+	if len(flows) != 1 || flows[0].Bytes != 700 {
+		t.Fatalf("egress delta: %+v", flows)
+	}
+}
+
+// IPFIX flow records name their sampler with selectorId (302), the same
+// element the options record announcing the rate uses.
+func TestIPFIXSelectorIDInFlowRecord(t *testing.T) {
+	dec := New(nil)
+	// Options template 257: scope selectorId, then samplingPacketInterval
+	// and samplingPacketSpace. Sampler 7 takes 1 packet in every 100.
+	optTmpl := set(3, uint16(257), uint16(3), uint16(1),
+		uint16(302), uint16(4), uint16(305), uint16(4), uint16(306), uint16(4))
+	pkt := ipfixMsg(1,
+		optTmpl,
+		set(257, uint32(7), uint32(1), uint32(99)),
+		set(2, tmpl(256, [2]uint16{8, 4}, [2]uint16{1, 4}, [2]uint16{302, 4})),
+		set(256, []byte{1, 2, 3, 4}, uint32(1000), uint32(7)))
+	flows, err := dec.DecodePacket(udp("10.0.0.1", 2055), pkt, testNow)
+	if err != nil || len(flows) != 1 {
+		t.Fatalf("flows=%d err=%v", len(flows), err)
+	}
+	if flows[0].SamplerID != 7 || flows[0].Bytes != 100000 {
+		t.Errorf("sampler_id=%d bytes=%d, want 7 100000", flows[0].SamplerID, flows[0].Bytes)
+	}
+}
+
+// One datagram cannot be turned into tens of thousands of rows by a template
+// with a tiny record.
+func TestRecordsPerPacketAreCapped(t *testing.T) {
+	dec := New(nil)
+	src := udp("10.0.0.1", 2055)
+	oneByte := set(2, tmpl(256, [2]uint16{4, 1}))
+
+	// The cap covers the whole datagram, not each set.
+	pkt := ipfixMsg(1, oneByte, set(256, make([]byte, 30000)), set(256, make([]byte, 30000)))
+	flows, err := dec.DecodePacket(src, pkt, testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(flows) != maxRecordsPerPacket {
+		t.Errorf("got %d flows, want the cap of %d", len(flows), maxRecordsPerPacket)
+	}
+	if got := dec.Stats().PacketsTruncated; got != 1 {
+		t.Errorf("packets_truncated=%d, want 1", got)
+	}
+
+	// A datagram that exactly reaches the cap lost nothing and is not counted.
+	pkt = ipfixMsg(1, set(256, make([]byte, maxRecordsPerPacket)))
+	flows, err = dec.DecodePacket(src, pkt, testNow)
+	if err != nil || len(flows) != maxRecordsPerPacket {
+		t.Fatalf("flows=%d err=%v", len(flows), err)
+	}
+	if got := dec.Stats().PacketsTruncated; got != 1 {
+		t.Errorf("packets_truncated=%d after an exact fit, want still 1", got)
+	}
+
+	// A full-size datagram of ordinary records is far below the cap.
+	rec := tmpl(256, [2]uint16{8, 4}, [2]uint16{12, 4}, [2]uint16{7, 2}, [2]uint16{11, 2}, [2]uint16{4, 1}, [2]uint16{1, 4}, [2]uint16{2, 4})
+	dec = New(nil)
+	pkt = ipfixMsg(1, set(2, rec), set(256, make([]byte, 21*3000)))
+	flows, _ = dec.DecodePacket(src, pkt, testNow)
+	if len(flows) != 3000 || dec.Stats().PacketsTruncated != 0 {
+		t.Errorf("ordinary records: flows=%d truncated=%d", len(flows), dec.Stats().PacketsTruncated)
 	}
 }

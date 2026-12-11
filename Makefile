@@ -2,7 +2,10 @@
 
 BIN_DIR=bin
 DIST_DIR=dist
-VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//' || echo 0.1.0)
+# The tag of the current commit without its leading v, or 0.1.0 when the
+# commit is not tagged. $(or) supplies the fallback: a shell "|| echo" after the
+# pipe would test sed's exit status, which is always 0.
+VERSION ?= $(or $(shell git describe --tags --exact-match 2>/dev/null | sed 's/^v//'),0.1.0)
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo "go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0")
 PKG_ARCHES ?= amd64 arm64
 

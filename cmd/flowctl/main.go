@@ -24,6 +24,18 @@ func main() {
 	}
 
 	subcmd := os.Args[1]
+	// Settle the subcommand before anything else, so a typo or a request for
+	// help prints the usage instead of a ClickHouse connection error.
+	switch subcmd {
+	case "hosts", "stats", "top", "query", "flows":
+	case "help", "-h", "-help", "--help":
+		printUsage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "flowctl: unknown command %q\n", subcmd)
+		printUsage()
+		os.Exit(1)
+	}
 	fs := flag.NewFlagSet(subcmd, flag.ExitOnError)
 
 	chAddr := fs.String("ch-addr", envOrDefault("CLICKHOUSE_ADDR", "127.0.0.1:9000"), "ClickHouse native address")
@@ -109,9 +121,6 @@ func main() {
 			log.Fatal(err)
 		}
 		outputFlows(flows, *formatFlag)
-	default:
-		printUsage()
-		os.Exit(1)
 	}
 }
 
@@ -265,8 +274,7 @@ func outputFlows(flows []model.Flow, format string) {
 		for _, f := range flows {
 			natCol := "-"
 			if f.HasNAT {
-				natCol = fmt.Sprintf("%s:%d -> %s:%d",
-					f.PostNATSrcIPStr, f.PostNATSrcPort, f.PostNATDstIPStr, f.PostNATDstPort)
+				natCol = natTuple(f)
 			}
 			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s:%d\t%s:%d\t%s\t%d\t%s\n",
 				f.FlowEnd.Local().Format("01-02 15:04:05"),
@@ -277,6 +285,27 @@ func outputFlows(flows []model.Flow, format string) {
 		}
 		w.Flush()
 	}
+}
+
+// natTuple renders the translated tuple of a flow. A side that was not
+// translated (source for DNAT-only, destination for SNAT-only) carries no
+// post-NAT value and is shown with its original address and port.
+func natTuple(f model.Flow) string {
+	srcIP, dstIP := f.PostNATSrcIPStr, f.PostNATDstIPStr
+	if srcIP == "" {
+		srcIP = f.SrcIPStr
+	}
+	if dstIP == "" {
+		dstIP = f.DstIPStr
+	}
+	srcPort, dstPort := f.PostNATSrcPort, f.PostNATDstPort
+	if srcPort == 0 {
+		srcPort = f.SrcPort
+	}
+	if dstPort == 0 {
+		dstPort = f.DstPort
+	}
+	return fmt.Sprintf("%s:%d -> %s:%d", srcIP, srcPort, dstIP, dstPort)
 }
 
 func humanBytes(b uint64) string {

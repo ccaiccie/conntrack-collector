@@ -966,9 +966,12 @@
         pill.append(el('span', { className: 'badge badge-nat' }, 'NAT'));
       }
       pill.append(ipNode(f.src_ip), ':', portNode(f.src_port), ' ➔ ');
-      if (f.has_nat && f.post_nat_src_ip) {
+      // A side that was not translated (the source of a DNAT-only flow, the
+      // destination of an SNAT-only one) has no post-NAT value; show its
+      // original address there.
+      if (f.has_nat) {
         pill.append(
-          '[', ipNode(f.post_nat_src_ip), `:${f.post_nat_src_port || f.src_port}`,
+          '[', ipNode(f.post_nat_src_ip || f.src_ip), `:${f.post_nat_src_port || f.src_port}`,
           ' → ', ipNode(f.post_nat_dst_ip || f.dst_ip), `:${f.post_nat_dst_port || f.dst_port}`, '] ➔ '
         );
       }

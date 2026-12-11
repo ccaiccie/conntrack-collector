@@ -28,7 +28,13 @@ const (
 	maxSamplersTotal        = 8192
 	maxSamplingRate         = 1 << 20
 	maxFlowDuration         = 10 * 365 * 24 * time.Hour
-	sweepInterval           = time.Minute
+	// maxRecordsPerPacket bounds how many data records one datagram may
+	// yield. A template made of a single one-byte field would otherwise turn
+	// one 64 KiB datagram into about 65,000 flow rows. A real flow record is
+	// tens of bytes long, so even a datagram of the maximum size stays well
+	// below this.
+	maxRecordsPerPacket = 4096
+	sweepInterval       = time.Minute
 )
 
 // Options tunes how the decoder treats exporter-supplied data.
@@ -45,6 +51,7 @@ type Stats struct {
 	TemplatesRejected uint64 // templates refused by size or count limits
 	MissingTemplate   uint64 // data sets skipped because no template was known
 	TimestampsClamped uint64 // flows whose times were outside the accepted window
+	PacketsTruncated  uint64 // datagrams cut short at maxRecordsPerPacket records
 }
 
 // sessionKey scopes templates and sampler state to one transport session and
@@ -99,6 +106,7 @@ type Decoder struct {
 	templatesRejected atomic.Uint64
 	missingTemplate   atomic.Uint64
 	timestampsClamped atomic.Uint64
+	packetsTruncated  atomic.Uint64
 }
 
 // New creates a new multi-protocol NetFlow/IPFIX Decoder with default options.
@@ -136,6 +144,7 @@ func (d *Decoder) Stats() Stats {
 		TemplatesRejected: d.templatesRejected.Load(),
 		MissingTemplate:   d.missingTemplate.Load(),
 		TimestampsClamped: d.timestampsClamped.Load(),
+		PacketsTruncated:  d.packetsTruncated.Load(),
 	}
 }
 
@@ -278,6 +287,7 @@ func (d *Decoder) decodeNetFlowV9(exporterIP net.IP, session sessionKey, pkt []b
 	}
 
 	var flows []model.Flow
+	budget := maxRecordsPerPacket
 
 	offset := 20
 	for offset+4 <= len(pkt) {
@@ -294,10 +304,13 @@ func (d *Decoder) decodeNetFlowV9(exporterIP net.IP, session sessionKey, pkt []b
 		case flowSetID == 1:
 			d.parseV9OptionsTemplates(session, payload, receivedAt)
 		case flowSetID >= 256:
-			flows = d.decodeDataSet(flows, session, flowSetID, payload, false, exporterIP, headerTime, sysUptimeMs, receivedAt)
+			flows = d.decodeDataSet(flows, &budget, session, flowSetID, payload, false, exporterIP, headerTime, sysUptimeMs, receivedAt)
 		}
 
 		offset += flowSetLen
+	}
+	if budget < 0 {
+		d.packetsTruncated.Add(1)
 	}
 
 	return flows, nil
@@ -322,6 +335,7 @@ func (d *Decoder) decodeIPFIX(exporterIP net.IP, session sessionKey, pkt []byte,
 	}
 
 	var flows []model.Flow
+	budget := maxRecordsPerPacket
 
 	offset := 16
 	for offset+4 <= msgLen {
@@ -338,19 +352,25 @@ func (d *Decoder) decodeIPFIX(exporterIP net.IP, session sessionKey, pkt []byte,
 		case setID == 3:
 			d.parseIPFIXTemplates(session, payload, true, receivedAt)
 		case setID >= 256:
-			flows = d.decodeDataSet(flows, session, setID, payload, true, exporterIP, headerTime, 0, receivedAt)
+			flows = d.decodeDataSet(flows, &budget, session, setID, payload, true, exporterIP, headerTime, 0, receivedAt)
 		}
 
 		offset += setLen
+	}
+	if budget < 0 {
+		d.packetsTruncated.Add(1)
 	}
 
 	return flows, nil
 }
 
 // decodeDataSet decodes every record of one data set, appending flow records
-// to flows and applying options records to the sampler table.
+// to flows and applying options records to the sampler table. budget is the
+// number of records the datagram may still yield; it is counted down across
+// all of the datagram's sets and left negative once records had to be skipped.
 func (d *Decoder) decodeDataSet(
 	flows []model.Flow,
+	budget *int,
 	session sessionKey,
 	templateID uint16,
 	payload []byte,
@@ -380,6 +400,11 @@ func (d *Decoder) decodeDataSet(
 	// the end of a set are never silently dropped.
 	recOff := 0
 	for recOff+tmpl.minLen <= len(payload) {
+		if *budget <= 0 {
+			*budget = -1
+			break
+		}
+		*budget--
 		if tmpl.options {
 			nextOff, err := d.decodeOptionsRecord(tmpl, payload, recOff, isIPFIX, session, receivedAt)
 			if err != nil {
@@ -812,15 +837,22 @@ func decodeTemplateRecord(
 	// Address-family detection is recorded separately from any ipVersion IE so
 	// the result does not depend on field order and never contradicts the
 	// addresses actually present.
+	// A template may carry both families with the unused one zero-filled, so
+	// an all-zero address never replaces a real one and only real addresses
+	// decide between the families.
 	var hasV4Addr, hasV6Addr, hasDeclaredVer bool
+	var realV4Addr, realV6Addr bool
 	var declaredVer uint8
 	var inlineRate uint64
 
 	// Delta, egress and running-total counters can all be present in one
 	// record. They are collected separately and one is chosen afterwards, so
-	// the result does not depend on field order.
+	// the result does not depend on field order. Whether a delta counter was
+	// present at all is recorded too: a delta of zero is a valid value and
+	// must not be replaced by the running total.
 	var deltaBytes, outBytes, totalBytes uint64
 	var deltaPackets, outPackets, totalPackets uint64
+	var hasDeltaBytes, hasDeltaPackets bool
 
 	for _, tf := range tmpl.fields {
 		val, next, err := readField(tf, payload, offset, isIPFIX)
@@ -837,8 +869,10 @@ func decodeTemplateRecord(
 		switch tf.fieldType {
 		case 1: // IN_BYTES / octetDeltaCount
 			deltaBytes += readUint(val)
+			hasDeltaBytes = true
 		case 2: // IN_PKTS / packetDeltaCount
 			deltaPackets += readUint(val)
+			hasDeltaPackets = true
 		case 4: // PROTOCOL / protocolIdentifier
 			f.Proto = uint8(readUint(val))
 		case 5: // SRC_TOS / ipClassOfService
@@ -849,8 +883,10 @@ func decodeTemplateRecord(
 			f.SrcPort = uint16(readUint(val))
 		case 8: // IPV4_SRC_ADDR / sourceIPv4Address
 			if len(val) == 4 {
-				f.SrcIP = model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
+				ip := v4Field(val)
+				f.SrcIP = preferNonZero(f.SrcIP, ip)
 				hasV4Addr = true
+				realV4Addr = realV4Addr || !isZeroIP(ip)
 			}
 		case 10: // INPUT_SNMP / ingressInterface
 			f.IngressIfIndex = uint32(readUint(val))
@@ -858,14 +894,16 @@ func decodeTemplateRecord(
 			f.DstPort = uint16(readUint(val))
 		case 12: // IPV4_DST_ADDR / destinationIPv4Address
 			if len(val) == 4 {
-				f.DstIP = model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
+				ip := v4Field(val)
+				f.DstIP = preferNonZero(f.DstIP, ip)
 				hasV4Addr = true
+				realV4Addr = realV4Addr || !isZeroIP(ip)
 			}
 		case 14: // OUTPUT_SNMP / egressInterface
 			f.EgressIfIndex = uint32(readUint(val))
 		case 15: // IPV4_NEXT_HOP / ipNextHopIPv4Address
 			if len(val) == 4 {
-				f.NextHop = model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
+				f.NextHop = preferNonZero(f.NextHop, v4Field(val))
 			}
 		case 16: // SRC_AS / bgpSourceAsNumber
 			f.SrcAS = uint32(readUint(val))
@@ -879,27 +917,29 @@ func decodeTemplateRecord(
 			hasFirstSwitched = true
 		case 23: // OUT_BYTES (nfv9)
 			outBytes += readUint(val)
+			hasDeltaBytes = true
 		case 24: // OUT_PKTS (nfv9)
 			outPackets += readUint(val)
+			hasDeltaPackets = true
 		case 27: // IPV6_SRC_ADDR / sourceIPv6Address
 			if len(val) == 16 {
-				ip := make(net.IP, 16)
-				copy(ip, val)
-				f.SrcIP = ip
+				ip := v6Field(val)
+				f.SrcIP = preferNonZero(f.SrcIP, ip)
 				hasV6Addr = true
+				realV6Addr = realV6Addr || !isZeroIP(ip)
 			}
 		case 28: // IPV6_DST_ADDR / destinationIPv6Address
 			if len(val) == 16 {
-				ip := make(net.IP, 16)
-				copy(ip, val)
-				f.DstIP = ip
+				ip := v6Field(val)
+				f.DstIP = preferNonZero(f.DstIP, ip)
 				hasV6Addr = true
+				realV6Addr = realV6Addr || !isZeroIP(ip)
 			}
 		case 34, 50: // SAMPLING_INTERVAL / samplerRandomInterval carried in the record
 			if v := readUint(val); v > 0 {
 				inlineRate = v
 			}
-		case 48: // FLOW_SAMPLER_ID / samplerId
+		case 48, 302: // FLOW_SAMPLER_ID / samplerId, selectorId
 			f.SamplerID = uint32(readUint(val))
 		case 60: // IP_PROTOCOL_VERSION / ipVersion
 			if v := uint8(readUint(val)); v == 4 || v == 6 {
@@ -908,9 +948,7 @@ func decodeTemplateRecord(
 			}
 		case 62: // IPV6_NEXT_HOP / ipNextHopIPv6Address
 			if len(val) == 16 {
-				ip := make(net.IP, 16)
-				copy(ip, val)
-				f.NextHop = ip
+				f.NextHop = preferNonZero(f.NextHop, v6Field(val))
 			}
 		case 85: // octetTotalCount
 			totalBytes = readUint(val)
@@ -942,12 +980,12 @@ func decodeTemplateRecord(
 			}
 		case 225: // postNATSourceIPv4Address
 			if len(val) == 4 {
-				f.PostNATSrcIP = model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
+				f.PostNATSrcIP = preferNonZero(f.PostNATSrcIP, v4Field(val))
 				postNATSrcSeen = true
 			}
 		case 226: // postNATDestinationIPv4Address
 			if len(val) == 4 {
-				f.PostNATDstIP = model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
+				f.PostNATDstIP = preferNonZero(f.PostNATDstIP, v4Field(val))
 				postNATDstSeen = true
 			}
 		case 227: // postNAPTSourceTransportPort
@@ -956,35 +994,38 @@ func decodeTemplateRecord(
 			f.PostNATDstPort = uint16(readUint(val))
 		case 281: // postNATSourceIPv6Address
 			if len(val) == 16 {
-				ip := make(net.IP, 16)
-				copy(ip, val)
-				f.PostNATSrcIP = ip
+				f.PostNATSrcIP = preferNonZero(f.PostNATSrcIP, v6Field(val))
 				postNATSrcSeen = true
 			}
 		case 282: // postNATDestinationIPv6Address
 			if len(val) == 16 {
-				ip := make(net.IP, 16)
-				copy(ip, val)
-				f.PostNATDstIP = ip
+				f.PostNATDstIP = preferNonZero(f.PostNATDstIP, v6Field(val))
 				postNATDstSeen = true
 			}
 		}
 	}
 
-	// Addresses are authoritative for the IP version; an exporter-supplied
-	// ipVersion IE is only used when the record carries no address at all.
-	// IPVersion stays 0 for records with neither, rather than guessing.
+	// Addresses are authoritative for the IP version. A real (non-zero)
+	// address decides first, so a zero-filled field of the other family in a
+	// dual-stack template cannot mislabel the flow. With no real address, the
+	// family whose fields are present decides; if both are present and empty,
+	// or neither is, an exporter-supplied ipVersion IE is used. IPVersion
+	// stays 0 when nothing settles it, rather than guessing.
 	switch {
-	case hasV6Addr:
+	case realV6Addr:
 		f.IPVersion = 6
-	case hasV4Addr:
+	case realV4Addr:
+		f.IPVersion = 4
+	case hasV6Addr && !hasV4Addr:
+		f.IPVersion = 6
+	case hasV4Addr && !hasV6Addr:
 		f.IPVersion = 4
 	case hasDeclaredVer:
 		f.IPVersion = declaredVer
 	}
 
-	f.Bytes = firstNonZero(deltaBytes, outBytes, totalBytes)
-	f.Packets = firstNonZero(deltaPackets, outPackets, totalPackets)
+	f.Bytes = chooseCounter(hasDeltaBytes, deltaBytes, outBytes, totalBytes)
+	f.Packets = chooseCounter(hasDeltaPackets, deltaPackets, outPackets, totalPackets)
 
 	if !hasStart {
 		if hasFirstSwitched && sysUptimeMs > 0 {
@@ -1031,15 +1072,41 @@ func isZeroIP(ip net.IP) bool {
 	return ip == nil || ip.Equal(net.IPv6zero) || ip.Equal(net.IPv4zero)
 }
 
-// firstNonZero picks a counter in order of preference: the per-record delta,
-// then the egress delta, then the running total.
-func firstNonZero(vals ...uint64) uint64 {
-	for _, v := range vals {
-		if v != 0 {
-			return v
-		}
+// chooseCounter picks a counter in order of preference: the per-record delta,
+// then the egress delta. The running total is used only when the record
+// carries no delta counter at all; with one present, a zero delta means no
+// traffic since the last export, and substituting the total would count the
+// whole flow again.
+func chooseCounter(hasDelta bool, delta, out, total uint64) uint64 {
+	switch {
+	case delta != 0:
+		return delta
+	case out != 0:
+		return out
+	case hasDelta:
+		return 0
 	}
-	return 0
+	return total
+}
+
+// preferNonZero returns next unless it is an all-zero placeholder standing in
+// front of a real address already held in cur. A template can carry the IPv4
+// and the IPv6 form of the same address, with the unused one zero-filled.
+func preferNonZero(cur, next net.IP) net.IP {
+	if isZeroIP(next) && !isZeroIP(cur) {
+		return cur
+	}
+	return next
+}
+
+func v4Field(val []byte) net.IP {
+	return model.NormalizeIPv6(net.IPv4(val[0], val[1], val[2], val[3]))
+}
+
+func v6Field(val []byte) net.IP {
+	ip := make(net.IP, 16)
+	copy(ip, val)
+	return ip
 }
 
 func uptimeToTime(headerTime time.Time, sysUptimeMs, eventUptimeMs uint32) time.Time {

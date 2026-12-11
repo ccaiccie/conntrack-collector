@@ -110,6 +110,47 @@ func TestWriterGivesUpOnRepeatedServerRejection(t *testing.T) {
 	}
 }
 
+// Attempts made while ClickHouse was unreachable must not count towards the
+// rejection limit: after an outage the buffer still gets its full allowance.
+func TestWriterOutageDoesNotUseUpRejectionAllowance(t *testing.T) {
+	db := &fakeDB{err: errors.New("dial tcp: connection refused")}
+	w, c := newTestWriter(db)
+
+	add(w, 10)
+	for i := 0; i < 2*maxServerRejections; i++ {
+		w.retryAt = time.Time{}
+		w.flush(false)
+	}
+
+	// The server is back but refuses the insert for a while.
+	db.err = fmt.Errorf("send: %w", &clickhouse.Exception{Code: 252, Message: "Too many parts"})
+	for i := 1; i < maxServerRejections; i++ {
+		w.retryAt = time.Time{}
+		w.flush(false)
+		if len(w.pending) != 10 || c.flowsLost.Load() != 0 {
+			t.Fatalf("rejection %d after an outage discarded the buffer: pending=%d lost=%d", i, len(w.pending), c.flowsLost.Load())
+		}
+	}
+
+	// A network error in between starts the count again.
+	db.err = errors.New("read: connection reset by peer")
+	w.retryAt = time.Time{}
+	w.flush(false)
+	db.err = fmt.Errorf("send: %w", &clickhouse.Exception{Code: 252, Message: "Too many parts"})
+	w.retryAt = time.Time{}
+	w.flush(false)
+	if len(w.pending) != 10 || c.flowsLost.Load() != 0 {
+		t.Fatalf("rejection count was not reset: pending=%d lost=%d", len(w.pending), c.flowsLost.Load())
+	}
+
+	db.err = nil
+	w.retryAt = time.Time{}
+	w.flush(false)
+	if len(w.pending) != 0 || c.flowsInserted.Load() != 10 || c.flowsLost.Load() != 0 {
+		t.Fatalf("recovery: pending=%d inserted=%d lost=%d", len(w.pending), c.flowsInserted.Load(), c.flowsLost.Load())
+	}
+}
+
 func TestWriterBoundsBufferAndFlushesOnClose(t *testing.T) {
 	db := &fakeDB{err: errors.New("connection refused")}
 	w, c := newTestWriter(db)

@@ -20,9 +20,10 @@ import (
 
 const (
 	insertTimeout = 15 * time.Second
-	// maxServerRejections is how often a batch that ClickHouse itself refuses
-	// is retried before it is given up on. An unreachable server is retried
-	// for as long as the buffer has room.
+	// maxServerRejections is how many times in a row ClickHouse itself may
+	// refuse a batch before it is given up on. An unreachable server is
+	// retried for as long as the buffer has room, and those attempts do not
+	// count towards this limit.
 	maxServerRejections = 5
 	maxRetryBackoff     = 30 * time.Second
 )
@@ -195,11 +196,11 @@ func main() {
 
 func logStats(prefix string, c *counters, dec *decoder.Decoder) {
 	ds := dec.Stats()
-	log.Printf("%s packets_rx=%d decode_errors=%d flows_decoded=%d flows_inserted=%d dropped=%d lost=%d templates=%d templates_rejected=%d missing_template=%d timestamps_clamped=%d",
+	log.Printf("%s packets_rx=%d decode_errors=%d flows_decoded=%d flows_inserted=%d dropped=%d lost=%d templates=%d templates_rejected=%d missing_template=%d timestamps_clamped=%d packets_truncated=%d",
 		prefix,
 		c.packetsRx.Load(), c.decodeErrors.Load(), c.flowsDecoded.Load(), c.flowsInserted.Load(),
 		c.flowsDropped.Load(), c.flowsLost.Load(),
-		ds.Templates, ds.TemplatesRejected, ds.MissingTemplate, ds.TimestampsClamped)
+		ds.Templates, ds.TemplatesRejected, ds.MissingTemplate, ds.TimestampsClamped, ds.PacketsTruncated)
 }
 
 // flowInserter is the part of the store the writer needs.
@@ -218,9 +219,10 @@ type batchWriter struct {
 	batchSize  int
 	maxPending int
 
-	pending  []model.Flow
-	failures int
-	retryAt  time.Time
+	pending    []model.Flow
+	failures   int // consecutive failed inserts of any kind; drives the backoff
+	rejections int // consecutive inserts ClickHouse itself refused
+	retryAt    time.Time
 }
 
 func (w *batchWriter) run(flowCh <-chan model.Flow, flushInterval time.Duration) {
@@ -278,9 +280,18 @@ func (w *batchWriter) flush(final bool) {
 	}
 
 	w.failures++
+	// Only answers from the server count towards giving up. Attempts made
+	// while it was unreachable say nothing about the batch, so an outage must
+	// not use up the allowance and get the buffer discarded on the first
+	// rejection after the server returns.
+	if store.IsServerRejection(err) {
+		w.rejections++
+	} else {
+		w.rejections = 0
+	}
 	giveUp := final ||
 		errors.Is(err, store.ErrInvalidBatch) ||
-		(store.IsServerRejection(err) && w.failures >= maxServerRejections)
+		w.rejections >= maxServerRejections
 	if giveUp {
 		log.Printf("[ERROR] ClickHouse insert failed, discarding %d flows after %d attempt(s): %v", len(w.pending), w.failures, err)
 		w.stats.flowsLost.Add(uint64(len(w.pending)))
@@ -301,6 +312,7 @@ func (w *batchWriter) reset() {
 		w.pending = w.pending[:0]
 	}
 	w.failures = 0
+	w.rejections = 0
 	w.retryAt = time.Time{}
 }
 

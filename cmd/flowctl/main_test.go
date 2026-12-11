@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"conntrack-collector/internal/model"
 )
 
 func TestParseTimeWindow(t *testing.T) {
@@ -45,5 +47,29 @@ func TestParseTimeWindow(t *testing.T) {
 	// An empty window is allowed.
 	if _, _, err := parseTimeWindow("", "2026-01-02 04:00:00", "2026-01-02 04:00:00"); err != nil {
 		t.Errorf("--from equal to --to: %v", err)
+	}
+}
+
+// The NAT column shows the original address and port on a side that was not
+// translated, instead of an empty address and port 0.
+func TestNATTuple(t *testing.T) {
+	base := model.Flow{SrcIPStr: "192.168.1.10", SrcPort: 51000, DstIPStr: "203.0.113.5", DstPort: 443, HasNAT: true}
+
+	snat := base
+	snat.PostNATSrcIPStr, snat.PostNATSrcPort = "198.51.100.1", 40001
+	if got, want := natTuple(snat), "198.51.100.1:40001 -> 203.0.113.5:443"; got != want {
+		t.Errorf("SNAT only: %q, want %q", got, want)
+	}
+
+	dnat := base
+	dnat.PostNATDstIPStr, dnat.PostNATDstPort = "10.0.0.80", 8443
+	if got, want := natTuple(dnat), "192.168.1.10:51000 -> 10.0.0.80:8443"; got != want {
+		t.Errorf("DNAT only: %q, want %q", got, want)
+	}
+
+	both := snat
+	both.PostNATDstIPStr, both.PostNATDstPort = "10.0.0.80", 8443
+	if got, want := natTuple(both), "198.51.100.1:40001 -> 10.0.0.80:8443"; got != want {
+		t.Errorf("both: %q, want %q", got, want)
 	}
 }
